@@ -59,9 +59,38 @@ function getCrZone(cr: bigint): string {
   return "Active";
 }
 
+type LoanFields = {
+  owner: string;
+  collateral: bigint;
+  debt: bigint;
+  debtDecimals: bigint;
+  interestRate: bigint;
+};
+
+function buildLoanItem(loanAddress: string, fields: LoanFields, allInterestRates: bigint[]) {
+  const { owner, collateral, debt, debtDecimals, interestRate } = fields;
+  const debtNorm = debtDecimals ? debt * SCALE / (10n ** debtDecimals) : debt;
+  const cr = debtNorm > 0n ? (collateral * SCALE) / debtNorm : 999n * SCALE;
+  return {
+    loanAddress,
+    owner,
+    collateral: formatAmount2(collateral, 18),
+    debt: formatAmount2(debt, Number(debtDecimals)),
+    interestRate: formatInterestRate(interestRate, allInterestRates),
+    crZone: getCrZone(cr),
+    lastUpdated: new Date().toISOString(),
+  };
+}
+
+function isContractNotFound(err: unknown): boolean {
+  const msg = err instanceof Error ? err.message : String(err);
+  return msg.includes("KeyNotFound") || msg.toLowerCase().includes("not found");
+}
+
 async function removeStaleLoans(
   activeAddresses: Set<string>,
   traversalComplete: boolean,
+  allInterestRates: bigint[],
 ): Promise<number> {
   let removed = 0;
   let lastKey: Record<string, unknown> | undefined;
@@ -77,17 +106,28 @@ async function removeStaleLoans(
 
     for (const item of result.Items ?? []) {
       const addr = item.loanAddress as string;
+      if (addr.startsWith("__")) continue; // cursor rows
       if (activeAddresses.has(addr)) continue;
 
       if (!traversalComplete) {
         // Traversal missed some loans — verify on-chain before deleting to avoid
         // removing a valid loan that broken list links prevented us from reaching.
         try {
-          await Loan.at(addr).fetchState();
-          // Contract still exists: keep it in DynamoDB.
-          console.log(`[Watcher] Traversal incomplete — keeping ${addr} (contract still live)`);
+          const loanState = await Loan.at(addr).fetchState();
+          // Contract still exists: refresh its row so values don't go stale.
+          await dynamo.send(
+            new PutCommand({
+              TableName: TABLE_NAME,
+              Item: buildLoanItem(addr, loanState.fields as LoanFields, allInterestRates),
+            }),
+          );
           continue;
-        } catch {
+        } catch (err) {
+          if (!isContractNotFound(err)) {
+            // Transient error — keep the row, retry next run.
+            console.warn(`[Watcher] Could not verify ${addr}, keeping: ${(err as Error).message}`);
+            continue;
+          }
           // Contract gone: safe to delete.
         }
       }
@@ -477,24 +517,10 @@ async function trackBorrowerOperationsEvents(
     // Fetch on-chain state — skip if contract no longer exists (loan closed/liquidated)
     try {
       const loanState = await Loan.at(loanAddress).fetchState();
-      const { owner, collateral, debt, debtDecimals, interestRate } = loanState.fields;
-
-      const debtNorm = debtDecimals ? (debt as bigint) * SCALE / (10n ** (debtDecimals as bigint)) : (debt as bigint);
-      const cr = debtNorm > 0n ? ((collateral as bigint) * SCALE) / debtNorm : 999n * SCALE;
-      const crZone = getCrZone(cr);
-
       await dynamo.send(
         new PutCommand({
           TableName: TABLE_NAME,
-          Item: {
-            loanAddress,
-            owner: owner as string,
-            collateral: formatAmount2(collateral as bigint, 18),
-            debt: formatAmount2(debt as bigint, Number(debtDecimals as bigint)),
-            interestRate: formatInterestRate(interestRate as bigint, allInterestRates),
-            crZone,
-            lastUpdated: new Date().toISOString(),
-          },
+          Item: buildLoanItem(loanAddress, loanState.fields as LoanFields, allInterestRates),
         }),
       );
       added++;
@@ -1055,63 +1081,56 @@ export async function handler(): Promise<void> {
 
   console.log(`[Watcher] Total loans on-chain: ${size}`);
 
-  if (size === 0n) {
-    console.log("[Watcher] No open loans — clearing stale DynamoDB entries.");
-    await removeStaleLoans(new Set());
-    return;
-  }
-
-  const total = Number(size);
-  const loanContractIds = await collectLoanContractIds(
-    startNodeId,
-    endNodeId,
-    total,
-    (msg) => console.log(`[Watcher] ${msg}`),
-  );
-
-  console.log(`[Watcher] Traversal complete — ${loanContractIds.length}/${total} loans found.`);
-
-  if (loanContractIds.length < total) {
-    console.warn(
-      `[Watcher] Missing ${total - loanContractIds.length} loan(s) after forward + backward traversal.`,
-    );
-  }
-
-  const activeAddresses = new Set<string>();
   let written = 0;
+  let removed = 0;
+  let found = 0;
 
-  for (const contractId of loanContractIds) {
-    try {
-      const loanAddress = addressFromContractId(contractId);
-      activeAddresses.add(loanAddress);
+  try {
+    if (size === 0n) {
+      console.log("[Watcher] No open loans — clearing stale DynamoDB entries.");
+      removed = await removeStaleLoans(new Set(), true, allInterestRates);
+    } else {
+      const total = Number(size);
+      const loanContractIds = await collectLoanContractIds(
+        startNodeId,
+        endNodeId,
+        total,
+        (msg) => console.log(`[Watcher] ${msg}`),
+      );
+      found = loanContractIds.length;
 
-      const loanState = await Loan.at(loanAddress).fetchState();
-      const { owner, collateral, debt, debtDecimals, interestRate } = loanState.fields;
+      console.log(`[Watcher] Traversal complete — ${found}/${total} loans found.`);
 
-      const debtNorm = debtDecimals ? debt * SCALE / (10n ** debtDecimals) : debt;
-      const cr = debtNorm > 0n ? (collateral * SCALE) / debtNorm : 999n * SCALE;
-      const crZone = getCrZone(cr);
+      if (found < total) {
+        console.warn(
+          `[Watcher] Missing ${total - found} loan(s) after forward + backward traversal.`,
+        );
+      }
 
-      await dynamo.send(new PutCommand({
-        TableName: TABLE_NAME,
-        Item: {
-          loanAddress,
-          owner: owner as string,
-          collateral: formatAmount2(collateral as bigint, 18),
-          debt: formatAmount2(debt as bigint, Number(debtDecimals as bigint)),
-          interestRate: formatInterestRate(interestRate as bigint, allInterestRates),
-          crZone,
-          lastUpdated: new Date().toISOString(),
-        },
-      }));
-      written++;
-    } catch (err) {
-      console.warn(`[Watcher] Failed to process loan ${contractId}: ${(err as Error).message}`);
+      const activeAddresses = new Set<string>();
+
+      for (const contractId of loanContractIds) {
+        try {
+          const loanAddress = addressFromContractId(contractId);
+          activeAddresses.add(loanAddress);
+
+          const loanState = await Loan.at(loanAddress).fetchState();
+          await dynamo.send(new PutCommand({
+            TableName: TABLE_NAME,
+            Item: buildLoanItem(loanAddress, loanState.fields as LoanFields, allInterestRates),
+          }));
+          written++;
+        } catch (err) {
+          console.warn(`[Watcher] Failed to process loan ${contractId}: ${(err as Error).message}`);
+        }
+      }
+
+      const traversalComplete = found >= total;
+      removed = await removeStaleLoans(activeAddresses, traversalComplete, allInterestRates);
     }
+  } catch (err) {
+    console.warn(`[Watcher] Loan sync failed: ${(err as Error).message}`);
   }
-
-  const traversalComplete = loanContractIds.length >= total;
-  const removed = await removeStaleLoans(activeAddresses, traversalComplete);
 
   if (PRICES_TABLE_NAME) {
     try {
@@ -1160,6 +1179,6 @@ export async function handler(): Promise<void> {
   }
 
   console.log(
-    `[Watcher] Done — wrote ${written}/${loanContractIds.length} loans, removed ${removed} stale.`,
+    `[Watcher] Done — wrote ${written}/${found} loans, removed ${removed} stale.`,
   );
 }

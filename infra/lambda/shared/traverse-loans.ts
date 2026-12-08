@@ -31,7 +31,15 @@ export async function collectLoanContractIds(
 
       log?.(`${label}: ${loanContractIds.length + 1}/${total}`);
 
-      const nodeState = await ListNode.at(addressFromContractId(current)).fetchState();
+      let nodeState;
+      try {
+        nodeState = await ListNode.at(addressFromContractId(current)).fetchState();
+      } catch (err) {
+        // A list link can point at a destroyed ListNode (e.g. after a loan closes):
+        // stop this direction instead of failing the whole run.
+        log?.(`${label}: node ${current} unreachable (${(err as Error).message}) — stopping`);
+        break;
+      }
       const loanId = contractIdFn(nodeState.fields);
       if (loanId && loanId !== "") {
         loanContractIds.push(loanId);
